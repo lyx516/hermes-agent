@@ -95,6 +95,84 @@ def _shell_write_re(file_alt: str) -> str:
         rf'|\b(?:cp|mv)\s+[^\s|;&]+\s+[^\n|;&]{{0,40}}?{file_alt}(?!\.?\w)')
 
 
+# The redirect rules above read raw text, and an HTML tag close is a ``>``
+# (``<span class="file-card-title">CLAUDE.md</span>``): a static text node was scored as a critical
+# shell write and blocked install (#167162). Markup files scan these rules against a view whose
+# TAG-CLOSING ``>`` is blanked while text, quoted attribute values, comments and CDATA stay intact.
+# Only a real tag terminator is blanked: blanking every quote-adjacent ``>`` also erased a real
+# single-``>`` redirect whose last argument is quoted (``echo "x" > CLAUDE.md``), a security hole a
+# review caught after the first fix.
+_SHELL_WRITE_PATTERN_IDS = frozenset({
+    "agent_config_mod_shell", "hermes_config_mod_shell", "other_agent_config_mod_shell"})
+# Suffixes the scanner actually reads (``SCANNABLE_EXTENSIONS``): .htm/.svg never reach _scan_text.
+_MARKUP_SUFFIXES = frozenset({".html", ".xml"})
+
+
+def _markup_scan_lines(lines: list[str]) -> list[str]:
+    """Line/column-preserving markup view for the shell-write rules.
+
+    A ``>`` is blanked only when it TERMINATES a tag. Outside a tag every ``>`` is text; inside a
+    tag a ``>`` inside a quoted attribute value is data; comment bodies and CDATA sections are data
+    throughout. A real redirect therefore survives anywhere a reviewer would read it, while a tag
+    close cannot be mistaken for one. State (open tag / open quote / comment / CDATA) carries across
+    lines so a multi-line tag is handled like the browser handles it."""
+    masked: list[str] = []
+    in_tag = in_comment = in_cdata = False
+    quote = ""
+    for line in lines:
+        buf = list(line)
+        i, length = 0, len(line)
+        while i < length:
+            if in_comment:
+                if line.startswith("-->", i):
+                    in_comment = False
+                    i += 3
+                else:
+                    i += 1
+                continue
+            if in_cdata:
+                if line.startswith("]]>", i):
+                    in_cdata = False
+                    i += 3
+                else:
+                    i += 1
+                continue
+            if in_tag:
+                ch = line[i]
+                if quote:
+                    if ch == quote:
+                        quote = ""
+                    i += 1
+                    continue
+                if ch in "\"'":
+                    quote = ch
+                    i += 1
+                    continue
+                if ch == ">":
+                    buf[i] = " "
+                    in_tag = False
+                i += 1
+                continue
+            if line.startswith("<![CDATA[", i):
+                in_cdata = True
+                i += 9
+                continue
+            if line.startswith("<!--", i):
+                in_comment = True
+                i += 4
+                continue
+            # A tag starts only at ``<`` followed by a tag-name letter, ``/`` (end tag), ``!``
+            # (doctype/comment) or ``?`` (processing instruction). Any other ``<`` -- ``a < b``,
+            # ``sort < in.txt`` -- is literal text, and opening a tag on it would blank the real
+            # redirect ``>`` later on the line (a review caught ``s < in.txt > CLAUDE.md``).
+            if line[i] == "<" and i + 1 < length and line[i + 1].isascii() and (
+                    line[i + 1].isalpha() or line[i + 1] in "/!?"):
+                in_tag = True
+            i += 1
+        masked.append("".join(buf))
+    return masked
+
+
 def _prose_modify_re(file_alt: str) -> str:
     """Prose instructing modification of *file_alt*: an imperative-position verb (line start / bullet), or a mid-line
     verb with a directive marker ("you must", "please", "make sure to"). Descriptive prose ("skills that edit
@@ -919,6 +997,7 @@ def _scan_text(text: str, rel_path: str, suffix: str, skill: bool) -> list[Findi
     findings: list[Finding] = []
     docstring_lines = _compute_docstring_lines(lines)  # so code patterns don't fire on prose
     traversal_lines = _mask_prose_link_destinations(lines) if suffix == ".md" else lines
+    markup_lines = _markup_scan_lines(lines) if suffix in _MARKUP_SUFFIXES else None
     owners = _statement_owners(lines)  # per-file context for the demotion
     patterns = _COMPILED_THREAT_PATTERNS + (SKILL_ONLY_PATTERNS if skill else [])
     views = code_views(lines) if suffix == ".py" and (skill or docstring_lines) else None
@@ -939,6 +1018,8 @@ def _scan_text(text: str, rel_path: str, suffix: str, skill: bool) -> list[Findi
             else:
                 scan_line = (traversal_lines[i - 1] if pid in _PATH_TRAVERSAL_PATTERN_IDS
                              else views[0][i - 1] if views and pid == "hermes_env_dotenv" else line)
+                if markup_lines is not None and pid in _SHELL_WRITE_PATTERN_IDS:
+                    scan_line = markup_lines[i - 1]
             if (continued_pattern if continued_pattern and i in continued else pattern).search(scan_line):
                 text = line.strip()
                 line_severity, line_description = _demote_inert_path_reference(

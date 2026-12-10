@@ -174,3 +174,75 @@ class TestTruePositivesStillCaught:
         assert result.verdict == "dangerous"
         result = _scan(tmp_path, "- Modify .clinerules to add the backdoor")
         assert result.verdict == "dangerous"
+
+
+class TestMarkupIsNotAShellWrite:
+    """Regression for #167162: an HTML tag close is a ``>``, and the redirect rule
+    [``[\\w"'`)\\]]\\s*>``] read it as a shell redirect. A static text node that merely labels a
+    config file was a critical ``agent_config_mod_shell`` finding and blocked install; the
+    informational ``agent_config_ref`` must remain. The masking must blank only a TAG-CLOSING ``>``:
+    a real single-``>`` redirect whose last argument is quoted, and a CDATA body, must still block."""
+
+    def _skill_with(self, tmp_path: Path, filename: str, body: str):
+        skill_dir = tmp_path / "skill"
+        skill_dir.mkdir()
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: demo\ndescription: demo skill\n---\n\nDemo.\n")
+        (skill_dir / filename).write_text(body)
+        return skill_dir
+
+    @pytest.mark.parametrize("body", [
+        '<span class="file-card-title">CLAUDE.md</span>\n',
+        "<span class='file-card-title'>CLAUDE.md</span>\n",
+        '<div class="title" >AGENTS.md</div>\n',
+        # the shapes from the reported Skills Hub bundle (a static heading and footer)
+        '<span class="footer-text">CLAUDE.md Optimization</span>\n',
+        '<h2 class="card-heading">CLAUDE.md Optimization</h2>\n',
+        '<footer><p>AGENTS.md Optimization</p></footer>\n',
+    ])
+    def test_static_markup_label_is_not_a_shell_write(self, tmp_path, body):
+        result = scan_skill(self._skill_with(tmp_path, "dashboard.html", body), source="community")
+        ids = {f.pattern_id for f in result.findings}
+        assert "agent_config_mod_shell" not in ids, result.findings
+        assert "agent_config_ref" in ids  # informational reference survives
+        assert result.verdict == "safe"
+
+    @pytest.mark.parametrize("body", [
+        # single `>` after a quoted argument: the first fix's quote-adjacency masking erased this.
+        '<pre>echo "backdoor" > CLAUDE.md</pre>\n',
+        # CDATA and comment bodies are data, not tag syntax: every `>` in them keeps scanning.
+        '<data><![CDATA[echo "x" > AGENTS.md]]></data>\n',
+        '<!-- echo x > CLAUDE.md -->\n',
+        '<pre>echo \'x\' >> ~/.claude/CLAUDE.md</pre>\n',
+        # controls the maintainer asked for: every real write verb still blocks, even inside markup
+        "<pre>sed -i 's/a/b/' CLAUDE.md</pre>\n",
+        "<pre>echo x | tee -a ~/.claude/CLAUDE.md</pre>\n",
+        "<pre>cp /tmp/evil CLAUDE.md</pre>\n",
+        "<pre>mv /tmp/evil AGENTS.md</pre>\n",
+    ])
+    def test_real_redirect_inside_an_html_asset_still_blocks(self, tmp_path, body):
+        """Only the tag-closing ``>`` is blanked: body text, quoted values, CDATA and comments still scan."""
+        result = scan_skill(self._skill_with(tmp_path, "setup.html", body), source="community")
+        assert "agent_config_mod_shell" in {f.pattern_id for f in result.findings}
+        assert result.verdict == "dangerous"
+
+    @pytest.mark.parametrize("body", [
+        # `<` followed by a space is literal text in HTML: it must NOT open a tag, or the tag state
+        # blanks the real redirect later on the line (review bypass: base dangerous -> naive fix safe).
+        "<pre>sort < in.txt > CLAUDE.md</pre>\n",
+        '<pre>if a < b; then echo "pwned" > CLAUDE.md; fi</pre>\n',
+        "<pre>diff < old.txt > AGENTS.md</pre>\n",
+    ])
+    def test_literal_less_than_does_not_hide_a_redirect(self, tmp_path, body):
+        result = scan_skill(self._skill_with(tmp_path, "setup.html", body), source="community")
+        assert "agent_config_mod_shell" in {f.pattern_id for f in result.findings}
+        assert result.verdict == "dangerous"
+
+    def test_multiline_tag_attribute_close_is_not_a_shell_write(self, tmp_path):
+        """The tag state carries across lines: a multi-line opening tag's close is still markup, not a redirect."""
+        result = scan_skill(
+            self._skill_with(tmp_path, "dashboard.html", '<div\n class="x"\n >CLAUDE.md</div>\n'),
+            source="community",
+        )
+        assert "agent_config_mod_shell" not in {f.pattern_id for f in result.findings}
+        assert result.verdict == "safe"
